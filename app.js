@@ -211,7 +211,7 @@ const A1 = (kind, range) => `https://sheets.googleapis.com/v4/spreadsheets/${S.i
 async function loadRows(kind) {
   const K = KINDS[kind];
   const r = await jget(`${A1(kind, 'A2:' + colLetter(K.cols.length - 1))}?valueRenderOption=UNFORMATTED_VALUE&dateTimeRenderOption=SERIAL_NUMBER`);
-  const rows = (r.values || []).map((v, i) => { const o = fromRow(kind, v); o._row = i + 2; return o; }).filter((o) => o.id);
+  const rows = (r.values || []).map((v, i) => { const o = fromRow(kind, v); o._row = i + 2; return o; }).filter((o) => /^[FA][a-z0-9]{2,}$/i.test(o.id)); // ignora cabeceras repetidas o filas manuales
   S.rows[kind] = rows;
   localStorage.setItem('ta_cache_' + kind, JSON.stringify(rows));
   return rows;
