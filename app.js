@@ -713,7 +713,7 @@ function loadGis() {
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
   await DB.open();
   S.ids = JSON.parse(localStorage.getItem('ta_ids') || '{}');
-  for (const k of ['factura', 'albaran']) { try { S.rows[k] = JSON.parse(localStorage.getItem('ta_cache_' + k) || '[]'); } catch (e) { S.rows[k] = []; } }
+  for (const k of ['factura', 'albaran']) { try { S.rows[k] = JSON.parse(localStorage.getItem('ta_cache_' + k) || '[]').filter((o) => /^[FA][a-z0-9]{2,}$/i.test(o.id)); } catch (e) { S.rows[k] = []; } }
   Auth.load(); Auth.consumeHash();
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
   render(); loadGis();
