@@ -148,6 +148,17 @@ async function findOne(name, mime) {
 async function shareAnyone(id) {
   await jsend(`https://www.googleapis.com/drive/v3/files/${id}/permissions`, 'POST', { type: 'anyone', role: 'reader', allowFileDiscovery: false });
 }
+// Facturas emitidas y cheques: carpeta y hojas privadas, sin enlace público.
+const PRIVATE_FOLDER = 'Cobros Asisval';
+const isPrivate = (kind) => kind === 'emitida' || kind === 'cheque';
+async function unshare(id) {
+  try { await gfetch(`https://www.googleapis.com/drive/v3/files/${id}/permissions/anyoneWithLink`, { method: 'DELETE' }); }
+  catch (e) { if (!/^Google 404/.test(e.message)) throw e; }
+}
+async function toPrivate(id) {
+  const ps = (await jget(`https://www.googleapis.com/drive/v3/files/${id}?fields=parents`)).parents || [];
+  if (!ps.includes(S.ids.priv)) await jsend(`https://www.googleapis.com/drive/v3/files/${id}?addParents=${S.ids.priv}&removeParents=${ps.join(',')}`, 'PATCH', {});
+}
 async function gidOf(spreadsheetId, title) {
   const r = await jget(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}?fields=sheets.properties(sheetId,title)`);
   const s = (r.sheets || []).find((x) => x.properties.title === title) || r.sheets[0];
@@ -193,16 +204,21 @@ function ensureResources() {
       await shareAnyone(f.id);
     }
     S.ids.folder = f.id;
+    let pf = await findOne(PRIVATE_FOLDER, FOLDER_MIME);
+    if (!pf) pf = await jsend('https://www.googleapis.com/drive/v3/files?fields=id', 'POST', { name: PRIVATE_FOLDER, mimeType: FOLDER_MIME });
+    await unshare(pf.id);
+    S.ids.priv = pf.id;
     for (const kind of ['factura', 'albaran', 'emitida', 'cheque']) {
       const K = KINDS[kind];
       let sh = await findOne(K.sheet, SHEET_MIME);
       if (!sh) {
         const c = await createSheet(kind); sh = { id: c.id }; S.ids[kind + 'Gid'] = c.gid;
-        await shareAnyone(sh.id);
+        if (!isPrivate(kind)) await shareAnyone(sh.id);
       } else if (S.ids[kind] !== sh.id || S.ids[kind + 'Gid'] == null) {
         S.ids[kind + 'Gid'] = await gidOf(sh.id, K.sheet);
       }
       S.ids[kind] = sh.id;
+      if (isPrivate(kind)) await unshare(sh.id);
       await fixHeader(kind);
       await fixLinks(kind).catch((e) => console.warn('enlaces', e));
     }
@@ -278,9 +294,9 @@ async function updateRecord(kind, rec) {
   await jsend(`${A1(kind, `A${row}:${last}${row}`)}?valueInputOption=USER_ENTERED`, 'PUT', { values: [toRow(kind, rec)] });
   await sortSheet(kind).catch((e) => console.warn('orden', e));
 }
-async function uploadPdf(blob, name) {
+async function uploadPdf(blob, name, kind) {
   const b = 'tab' + uid();
-  const body = new Blob([`--${b}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify({ name, parents: [S.ids.folder], mimeType: 'application/pdf' })}\r\n--${b}\r\nContent-Type: application/pdf\r\n\r\n`, blob, `\r\n--${b}--`]);
+  const body = new Blob([`--${b}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify({ name, parents: [isPrivate(kind) ? S.ids.priv : S.ids.folder], mimeType: 'application/pdf' })}\r\n--${b}\r\nContent-Type: application/pdf\r\n\r\n`, blob, `\r\n--${b}--`]);
   const r = await gfetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id', { method: 'POST', headers: { 'Content-Type': `multipart/related; boundary=${b}` }, body });
   return (await r.json()).id;
 }
@@ -344,9 +360,9 @@ async function processItem(it, manual) {
   try {
     if (Auth.valid() && navigator.onLine) { // el PDF sube a Drive aunque la IA falle
       try {
-        if (!S.ids.folder) await ensureResources();
-        if (!it.pdfId) { it.pdfId = await uploadPdf(it.pdf, `pendiente_${it.id}.pdf`); await DB.put(it); }
-        if (it.cardPdf && !it.cardId) { it.cardId = await uploadPdf(it.cardPdf, `pendiente_${it.id}_tarjeta.pdf`); await DB.put(it); }
+        if (!S.ids.folder || !S.ids.priv) await ensureResources();
+        if (!it.pdfId) { it.pdfId = await uploadPdf(it.pdf, `pendiente_${it.id}.pdf`, it.kind); await DB.put(it); }
+        if (it.cardPdf && !it.cardId) { it.cardId = await uploadPdf(it.cardPdf, `pendiente_${it.id}_tarjeta.pdf`, it.kind); await DB.put(it); }
       } catch (e) { if (!(e instanceof AuthError)) console.warn('subida', e); }
     }
     if (it.status === 'nuevo' || it.status === 'error') {
@@ -515,10 +531,11 @@ async function doSaveReview(data) {
     if (it.kind === 'cheque') { await loadRows('emitida'); done(); if (!await prepCheque(rec, rows)) return; done = busy('Guardando…'); }
     const dup = findDuplicate(it.kind, rec, rows);
     if (dup) { done(); const ok = await dupDialog(it.kind, dup); if (!ok) return; done = busy('Guardando…'); }
-    if (!it.pdfId) { it.pdfId = await uploadPdf(it.pdf, 'tmp.pdf'); await DB.put(it); }
-    if (it.cardPdf && !it.cardId) { it.cardId = await uploadPdf(it.cardPdf, 'tmp.pdf'); await DB.put(it); }
+    if (!it.pdfId) { it.pdfId = await uploadPdf(it.pdf, 'tmp.pdf', it.kind); await DB.put(it); }
+    if (it.cardPdf && !it.cardId) { it.cardId = await uploadPdf(it.cardPdf, 'tmp.pdf', it.kind); await DB.put(it); }
     rec.pdfId = it.pdfId; rec.cardId = it.cardId || rec.cardId || '';
     await DB.put(it);
+    if (isPrivate(it.kind)) for (const fid of [it.pdfId, it.cardId].filter(Boolean)) await toPrivate(fid);
     await renameFile(it.pdfId, rec.id + '.pdf'); if (it.cardId) await renameFile(it.cardId, rec.id + (it.kind === 'cheque' ? '_factura.pdf' : '_tarjeta.pdf'));
     if (written) await updateRecord(it.kind, rec); // ya se escribió en un intento anterior
     else await appendRecord(it.kind, rec);
@@ -705,9 +722,10 @@ function vSettings() {
   <button data-act="connect2">Conectar (alternativa, sin ventana emergente)</button>
   ${ok ? '<button data-act="logout">Cerrar sesión</button>' : ''}</div></div>
   <h3>Enlaces fijos (solo lectura para contabilidad)</h3>
-  ${S.ids.folder ? link('Carpeta de PDF', folderUrl()) + link('Hoja Facturas', sheetUrl('factura')) + link('Hoja Albaranes', sheetUrl('albaran')) + (S.ids.emitida ? link('Hoja Facturas emitidas', sheetUrl('emitida')) : '') + (S.ids.cheque ? link('Hoja Cobros cheques', sheetUrl('cheque')) : '') +
+  ${S.ids.folder ? link('Carpeta de PDF', folderUrl()) + link('Hoja Facturas', sheetUrl('factura')) + link('Hoja Albaranes', sheetUrl('albaran')) +
     '<button data-act="reshare">Reaplicar permiso "cualquiera con el enlace · lector"</button>' : '<p class="muted">Se crearán al conectar con Google.</p>'}
   <div class="note">Cualquiera con el enlace puede leer los PDF y las hojas (incluidos NIF y datos de clientes). No los difundas fuera de contabilidad.</div>
+  ${S.ids.priv ? `<h3>Privado (no se comparte)</h3><div class="card">${[['Carpeta Cobros Asisval', `https://drive.google.com/drive/folders/${S.ids.priv}`], ['Hoja Facturas emitidas', sheetUrl('emitida')], ['Hoja Cobros cheques', sheetUrl('cheque')]].map(([l, u]) => `<div><a href="${esc(u)}" target="_blank" rel="noopener">${l}</a></div>`).join('')}</div>` : ''}
   <p class="muted">Almacenamiento persistente: <span id="persist">…</span></p>`;
 }
 
@@ -752,7 +770,7 @@ document.addEventListener('click', async (e) => {
       case 'connect2': Auth.redirect(); break;
       case 'logout': Auth.clear(); render(); break;
       case 'copy': navigator.clipboard.writeText(d.v).then(() => toast('Enlace copiado')); break;
-      case 'reshare': withAuth(async () => { await shareAnyone(S.ids.folder); await shareAnyone(S.ids.factura); await shareAnyone(S.ids.albaran); await shareAnyone(S.ids.emitida); await shareAnyone(S.ids.cheque); toast('Permisos aplicados'); }).catch(fail); break;
+      case 'reshare': withAuth(async () => { await shareAnyone(S.ids.folder); await shareAnyone(S.ids.factura); await shareAnyone(S.ids.albaran); toast('Permisos aplicados'); }).catch(fail); break;
       case 'back': S.det = null; go('home'); refreshList(); break;
       case 'shot': S.cap.target = d.t; $('#cam').click(); break;
       case 'gallery': S.cap.target = d.t; $('#gal').click(); break;
