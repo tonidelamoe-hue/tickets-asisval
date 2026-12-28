@@ -1,7 +1,7 @@
 'use strict';
 /* Tickets Asisval — PWA. Sin dependencias ni paso de compilación. */
 const { KINDS, PEND, toRow, fromRow, normNum, parseAIJson, promptFor, findDuplicate, buildPdfBytes, pdfToJpegs,
-  dateToSerial, fmtMoney, fmtDate, slug } = TA;
+  dateToSerial, fmtMoney, fmtDate, debts, nextCode } = TA;
 const CFG = window.CONFIG;
 const SCOPES = 'https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/spreadsheets';
 const FOLDER_MIME = 'application/vnd.google-apps.folder';
@@ -41,7 +41,7 @@ const todayKey = () => new Date().toISOString().slice(0, 10);
 function fail(e) {
   console.error(e);
   if (e instanceof AuthError) { toast('Conecta con Google para continuar (botón "Conectar").'); render(); return; }
-  if (e instanceof TypeError || !navigator.onLine) { toast('Sin conexión. Se reintentará cuando vuelva.'); return; }
+  if (!navigator.onLine || (e instanceof TypeError && /fetch|load failed|network/i.test(e.message))) { toast('Sin conexión: NO se ha guardado. Reintenta con cobertura.', 8000); return; }
   toast(e.message || String(e), 6000);
 }
 
@@ -70,7 +70,7 @@ const DB = {
   },
   put(it) { return this.tx('readwrite', (s) => s.put(it)); },
   get(id) { return this.tx('readonly', (s) => s.get(id)); },
-  all() { return this.tx('readonly', (s) => s.getAll()); },
+  all() { return this.tx('readonly', (s) => s.getAll()).then((l) => l.filter((x) => x.id !== 'draft')); },
   del(id) { return this.tx('readwrite', (s) => s.delete(id)); }
 };
 
@@ -135,7 +135,7 @@ const jsend = async (url, method, body) => (await gfetch(url, { method, headers:
 
 /* ================= Drive y Sheets ================= */
 const S = {
-  view: 'home', tab: 'facturas', rows: { factura: [], albaran: [] }, ids: {}, pend: [], cap: null, rev: null, det: null,
+  view: 'home', tab: 'facturas', rows: { factura: [], albaran: [], emitida: [], cheque: [] }, ids: {}, pend: [], cap: null, rev: null, det: null,
   f: { q: '', field: 'todo', from: '', to: '', arch: 'mostrar' }, busy: new Set(), running: false, ensuring: null
 };
 const saveIds = () => localStorage.setItem('ta_ids', JSON.stringify(S.ids));
@@ -177,6 +177,9 @@ async function createSheet(kind) {
     ...K.hidden.map((h) => ({ updateDimensionProperties: { range: { sheetId: gid, dimension: 'COLUMNS', startIndex: h, endIndex: h + 1 }, properties: { hiddenByUser: true }, fields: 'hiddenByUser' } })),
     ...Object.entries(K.widths).map(([c, w]) => ({ updateDimensionProperties: { range: { sheetId: gid, dimension: 'COLUMNS', startIndex: +c, endIndex: +c + 1 }, properties: { pixelSize: w }, fields: 'pixelSize' } }))
   ];
+  if (kind === 'cheque') reqs.push({ addConditionalFormatRule: { index: 0, rule: { ranges: [rng(1, 3000, I.saldo, I.saldo + 1)], booleanRule: {
+    condition: { type: 'CUSTOM_FORMULA', values: [{ userEnteredValue: `=AND($A2<>"";$${colLetter(I.saldo)}2<=0)` }] },
+    format: { backgroundColor: { red: 0.8, green: 0.94, blue: 0.8 } } } } } });
   await jsend(`https://sheets.googleapis.com/v4/spreadsheets/${id}:batchUpdate`, 'POST', { requests: reqs });
   return { id, gid };
 }
@@ -190,7 +193,7 @@ function ensureResources() {
       await shareAnyone(f.id);
     }
     S.ids.folder = f.id;
-    for (const kind of ['factura', 'albaran']) {
+    for (const kind of ['factura', 'albaran', 'emitida', 'cheque']) {
       const K = KINDS[kind];
       let sh = await findOne(K.sheet, SHEET_MIME);
       if (!sh) {
@@ -200,10 +203,50 @@ function ensureResources() {
         S.ids[kind + 'Gid'] = await gidOf(sh.id, K.sheet);
       }
       S.ids[kind] = sh.id;
+      await fixHeader(kind);
+      await fixLinks(kind).catch((e) => console.warn('enlaces', e));
     }
     saveIds();
   })().finally(() => { S.ensuring = null; });
   return S.ensuring;
+}
+
+// La cabecera debe estar en la fila 1: si no, la app no ve el registro que ocupa su sitio.
+async function fixHeader(kind) {
+  const K = KINDS[kind], sheetId = S.ids[kind + 'Gid'];
+  const col = (await jget(`${A1(kind, 'A1:A')}?valueRenderOption=UNFORMATTED_VALUE`)).values || [];
+  const h = col.findIndex((v) => v[0] === 'ID' || v[0] === 'Código');
+  const showA = { updateDimensionProperties: { range: { sheetId, dimension: 'COLUMNS', startIndex: 0, endIndex: 1 }, properties: { hiddenByUser: false, pixelSize: 90 }, fields: 'hiddenByUser,pixelSize' } };
+  if (h === 0) {
+    if (col[0][0] === 'ID') await jsend(`https://sheets.googleapis.com/v4/spreadsheets/${S.ids[kind]}:batchUpdate`, 'POST', { requests: [
+      { updateCells: { range: { sheetId, startRowIndex: 0, endRowIndex: 1, startColumnIndex: 0, endColumnIndex: 1 }, rows: [{ values: [{ userEnteredValue: { stringValue: K.cols[0] } }] }], fields: 'userEnteredValue' } }, showA] });
+    return;
+  }
+  const rows = { sheetId, dimension: 'ROWS', startIndex: h < 0 ? 0 : h, endIndex: h < 0 ? 1 : h + 1 };
+  const row1 = { sheetId, startRowIndex: 0, endRowIndex: 1, startColumnIndex: 0, endColumnIndex: K.cols.length };
+  await jsend(`https://sheets.googleapis.com/v4/spreadsheets/${S.ids[kind]}:batchUpdate`, 'POST', { requests: [
+    h < 0 ? { insertDimension: { range: rows } } : { moveDimension: { source: rows, destinationIndex: 0 } },
+    { setDataValidation: { range: row1 } },
+    { updateCells: { range: row1, rows: [{ values: K.cols.map((c) => ({ userEnteredValue: { stringValue: c },
+      userEnteredFormat: { backgroundColor: { red: 0.12, green: 0.16, blue: 0.23 }, textFormat: { bold: true, foregroundColor: { red: 1, green: 1, blue: 1 } } } })) }],
+      fields: 'userEnteredValue,userEnteredFormat' } },
+    { setBasicFilter: { filter: { range: { sheetId, startRowIndex: 0, startColumnIndex: 0, endColumnIndex: K.cols.length } } } },
+    showA
+  ] });
+}
+
+// Repara los enlaces "#ERROR!": con la hoja en español la fórmula separa con ";" y no con ",".
+async function fixLinks(kind) {
+  const K = KINDS[kind], sheetId = S.ids[kind + 'Gid'];
+  const rows = (await jget(`${A1(kind, 'A1:' + colLetter(K.cols.length - 1))}?valueRenderOption=FORMULA`)).values || [];
+  const requests = [];
+  rows.forEach((row, i) => [K.idx.link, K.idx.linkCard].forEach((c) => {
+    const v = c == null ? '' : String(row[c] || '');
+    if (!/^=HYPERLINK\("[^"]*","/i.test(v)) return;
+    requests.push({ updateCells: { range: { sheetId, startRowIndex: i, endRowIndex: i + 1, startColumnIndex: c, endColumnIndex: c + 1 },
+      rows: [{ values: [{ userEnteredValue: { formulaValue: v.replace('","', '";"') } }] }], fields: 'userEnteredValue' } });
+  }));
+  if (requests.length) await jsend(`https://sheets.googleapis.com/v4/spreadsheets/${S.ids[kind]}:batchUpdate`, 'POST', { requests });
 }
 
 const A1 = (kind, range) => `https://sheets.googleapis.com/v4/spreadsheets/${S.ids[kind]}/values/${encodeURIComponent(KINDS[kind].sheet + '!' + range)}`;
@@ -211,7 +254,7 @@ const A1 = (kind, range) => `https://sheets.googleapis.com/v4/spreadsheets/${S.i
 async function loadRows(kind) {
   const K = KINDS[kind];
   const r = await jget(`${A1(kind, 'A2:' + colLetter(K.cols.length - 1))}?valueRenderOption=UNFORMATTED_VALUE&dateTimeRenderOption=SERIAL_NUMBER`);
-  const rows = (r.values || []).map((v, i) => { const o = fromRow(kind, v); o._row = i + 2; return o; }).filter((o) => /^[FA][a-z0-9]{2,}$/i.test(o.id)); // ignora cabeceras repetidas o filas manuales
+  const rows = (r.values || []).map((v, i) => { const o = fromRow(kind, v); o._row = i + 2; return o; }).filter((o) => /^[FAC][a-z0-9]{2,}$/i.test(o.id)); // ignora cabeceras repetidas o filas manuales
   S.rows[kind] = rows;
   localStorage.setItem('ta_cache_' + kind, JSON.stringify(rows));
   return rows;
@@ -224,7 +267,7 @@ async function sortSheet(kind) {
 }
 async function appendRecord(kind, rec) {
   await jsend(`${A1(kind, 'A1')}:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS`, 'POST', { values: [toRow(kind, rec)] });
-  await sortSheet(kind);
+  await sortSheet(kind).catch((e) => console.warn('orden', e)); // la fila ya está escrita
 }
 async function updateRecord(kind, rec) {
   const K = KINDS[kind];
@@ -233,7 +276,7 @@ async function updateRecord(kind, rec) {
   if (i < 0) throw new Error('No encuentro la fila en la hoja (¿se borró?).');
   const row = i + 2, last = colLetter(K.cols.length - 1);
   await jsend(`${A1(kind, `A${row}:${last}${row}`)}?valueInputOption=USER_ENTERED`, 'PUT', { values: [toRow(kind, rec)] });
-  await sortSheet(kind);
+  await sortSheet(kind).catch((e) => console.warn('orden', e));
 }
 async function uploadPdf(blob, name) {
   const b = 'tab' + uid();
@@ -241,7 +284,7 @@ async function uploadPdf(blob, name) {
   const r = await gfetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id', { method: 'POST', headers: { 'Content-Type': `multipart/related; boundary=${b}` }, body });
   return (await r.json()).id;
 }
-const renameFile = (id, name) => jsend(`https://www.googleapis.com/drive/v3/files/${id}`, 'PATCH', { name }).catch(() => null);
+const renameFile = (id, name) => jsend(`https://www.googleapis.com/drive/v3/files/${id}`, 'PATCH', { name });
 const trashFile = (id) => jsend(`https://www.googleapis.com/drive/v3/files/${id}`, 'PATCH', { trashed: true }).catch(() => null);
 const folderUrl = () => `https://drive.google.com/drive/folders/${S.ids.folder}`;
 const sheetUrl = (k) => `https://docs.google.com/spreadsheets/d/${S.ids[k]}/edit`;
@@ -263,6 +306,7 @@ async function callGemini(prompt, imgs, s) {
   }
   if (r.status === 429) throw new AIError('Gemini: límite de uso alcanzado (429). Reintenta luego o cambia a Claude.', 'quota');
   if (r.status === 400 || r.status === 401 || r.status === 403) throw new AIError(`Gemini rechazó la petición (${r.status}). Revisa clave y modelo.`, 'auth');
+  if (r.status === 503) throw new AIError('Gemini saturado (503). Reintenta en unos minutos.', 'other');
   if (!r.ok) throw new AIError(`Gemini error ${r.status}`, 'other');
   const j = await r.json();
   const t = ((j.candidates && j.candidates[0] && j.candidates[0].content && j.candidates[0].content.parts) || []).map((p) => p.text || '').join('');
@@ -276,7 +320,7 @@ async function callClaude(prompt, imgs, s) {
     r = await fetch('https://api.anthropic.com/v1/messages', { method: 'POST', headers: {
       'content-type': 'application/json', 'x-api-key': s.claudeKey.trim(), 'anthropic-version': '2023-06-01',
       'anthropic-dangerous-direct-browser-access': 'true' },
-    body: JSON.stringify({ model: s.claudeModel.trim(), max_tokens: 1024, temperature: 0, messages: [{ role: 'user', content: [
+    body: JSON.stringify({ model: s.claudeModel.trim(), max_tokens: 1024, messages: [{ role: 'user', content: [
       ...imgs.map((d) => ({ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: d } })), { type: 'text', text: prompt }] }] }) });
   } catch (e) { throw new AIError('Sin conexión', 'offline'); }
   if (r.status === 429 || r.status === 529) throw new AIError(`Claude saturado o sin cupo (${r.status}).`, 'quota');
@@ -295,7 +339,7 @@ async function extract(it, prov) {
 
 /* ================= cola de pendientes ================= */
 async function processItem(it, manual) {
-  if (S.busy.has(it.id)) return;
+  if (S.busy.has(it.id) || (S.rev && S.rev.item.id === it.id)) return; // en revisión: evita subir el PDF dos veces
   S.busy.add(it.id);
   try {
     if (Auth.valid() && navigator.onLine) { // el PDF sube a Drive aunque la IA falle
@@ -314,9 +358,15 @@ async function processItem(it, manual) {
       const prov = getS().provider;
       try { it.data = await extract(it, prov); it.status = 'extraido'; it.by = prov; it.err = ''; it.errKind = ''; }
       catch (e) { it.status = 'error'; it.err = e.message; it.errKind = e.kind || 'other'; it.errAt = Date.now(); }
-      await DB.put(it);
+      await putIfExists(it);
     }
   } finally { S.busy.delete(it.id); }
+}
+// Un escaneo ya guardado o descartado no debe reaparecer; los PDF ya subidos no se vuelven a subir.
+async function putIfExists(it) {
+  const cur = await DB.get(it.id); if (!cur) return;
+  it.pdfId = it.pdfId || cur.pdfId; it.cardId = it.cardId || cur.cardId;
+  await DB.put(it);
 }
 async function processQueue(manual) {
   if (S.running) return; S.running = true;
@@ -362,6 +412,8 @@ async function mkPdf(blobs) {
   return new Blob([buildPdfBytes(u8)], { type: 'application/pdf' });
 }
 function startCapture(kind) { S.cap = { kind, main: [], card: [], enhance: true, target: 'main', urls: new Map() }; go('capture'); }
+// Las fotos se guardan según se hacen: si iOS cierra la app antes de "Continuar", no se pierden.
+const saveDraft = () => { const c = S.cap; return DB.put({ id: 'draft', kind: c.kind, main: c.main, card: c.card, enhance: c.enhance }).catch((e) => { console.warn(e); toast('Aviso: no se ha podido guardar la foto en el móvil. Termina sin salir de la app.', 6000); }); };
 const urlOf = (b) => { if (!S.cap.urls.has(b)) S.cap.urls.set(b, URL.createObjectURL(b)); return S.cap.urls.get(b); };
 
 async function finishCapture() {
@@ -370,6 +422,7 @@ async function finishCapture() {
     const it = { id: uid(), kind: c.kind, created: Date.now(), status: 'nuevo', pages: c.main, cardPages: c.card,
       pdf: await mkPdf(c.main), cardPdf: c.card.length ? await mkPdf(c.card) : null, pdfId: null, cardId: null, data: {}, err: '', errKind: '' };
     await DB.put(it); // desde aquí el escaneo ya no se pierde
+    await DB.del('draft');
     c.urls.forEach((u) => URL.revokeObjectURL(u)); S.cap = null;
     await refreshPend(); openReview(it, true);
   } catch (e) { fail(e); } finally { done(); }
@@ -381,48 +434,104 @@ function openReview(it, auto) {
   S.rev.urls = it.pages.map((b) => URL.createObjectURL(b));
   go('review');
 }
+// Campos que el usuario ha cambiado a mano en el formulario de revisión.
+function typedEdits() {
+  if (!S.rev || S.view !== 'review' || !$('#frm')) return {};
+  const old = S.rev.item.data || {};
+  return Object.fromEntries(Object.entries(readForm(S.rev.item.kind)).filter(([k, v]) => v !== '' && v !== String(old[k] == null ? '' : old[k])));
+}
 async function reviewExtract(prov) {
-  const it = S.rev.item; S.rev.state = 'leyendo'; render(); S.busy.add(it.id);
-  try { it.data = await extract(it, prov); it.status = 'extraido'; it.by = prov || getS().provider; it.err = ''; it.errKind = ''; S.rev.state = 'listo'; }
-  catch (e) { it.status = 'error'; it.err = e.message; it.errKind = e.kind || 'other'; it.errAt = Date.now(); S.rev.state = 'error'; }
+  const rev = S.rev, it = rev.item;
+  it.data = { ...it.data, ...typedEdits() };
+  rev.state = 'leyendo'; render(); S.busy.add(it.id);
+  try {
+    const data = await extract(it, prov);
+    const edits = S.rev === rev ? typedEdits() : {};
+    const keep = Object.fromEntries(['obra', 'desc', 'deuda', 'tipo'].concat(it.kind === 'cheque' ? ['reparacion', 'total'] : []).filter((k) => it.data[k]).map((k) => [k, it.data[k]]));
+    it.data = { ...data, ...keep, ...edits };
+    it.status = 'extraido'; it.by = prov || getS().provider; it.err = ''; it.errKind = ''; rev.state = 'listo';
+  }
+  catch (e) { it.data = { ...it.data, ...(S.rev === rev ? typedEdits() : {}) }; it.status = 'error'; it.err = e.message; it.errKind = e.kind || 'other'; it.errAt = Date.now(); rev.state = 'error'; }
   finally { S.busy.delete(it.id); }
-  await DB.put(it); if (S.view === 'review') render();
+  await putIfExists(it); if (S.rev === rev && S.view === 'review') render();
 }
 function leaveReview() { if (S.rev) S.rev.urls.forEach((u) => URL.revokeObjectURL(u)); S.rev = null; }
 
 const hasKeyAny = () => !!(keyFor('gemini') || keyFor('claude'));
-function recFromForm(kind, data, extra) { return { id: (kind === 'factura' ? 'F' : 'A') + extra.id, ...data, pdfId: extra.pdfId, cardId: extra.cardId || '', estado: false, alta: dateToSerial(), estMod: '' }; }
-const docName = (kind, d) => `${d.fecha || 'sin-fecha'}_${slug(d.proveedor) || 'sin-proveedor'}_${kind === 'factura' ? (d.total || 'sin-total') : (slug(d.numero) || 'sin-num')}_${KINDS[kind].tag}`;
+function recFromForm(kind, data, extra) { return { id: extra.code, ...data, pdfId: extra.pdfId, cardId: extra.cardId || '', estado: false, alta: dateToSerial(), estMod: '' }; }
 
 function dupDialog(kind, d) {
-  const imp = kind === 'factura' ? d.total : d.importe;
+  const imp = KINDS[kind].idx.importe != null ? d.importe : d.total;
   return modal(`<h3>Posible duplicado</h3><p>Ya hay una fila guardada igual:</p>
     <div class="card"><b>${esc(d.proveedor)}</b><br>${esc(fmtDate(d.fecha))} · Nº ${esc(d.numero || '—')}<br>${imp ? esc(fmtMoney(imp)) + '<br>' : ''}Obra: ${esc(d.obra || PEND)}${d.estado ? '<br><span class="tag">Archivada</span>' : ''}</div>`,
     [{ t: 'Cancelar (no guardar)', v: false, cls: 'pri' }, { t: 'Guardar igualmente', v: true }]);
 }
 
+const allDebts = (exceptId) => debts(S.rows.cheque, exceptId, S.rows.emitida);
+const totalPend = () => allDebts().reduce((a, d) => a + Math.max(0, d.pendiente), 0);
+// Anota en "Facturas emitidas" lo cobrado y lo pendiente según los cheques.
+async function syncEmitidas() {
+  const ds = allDebts(); let changed = false;
+  for (const f of S.rows.emitida) {
+    const d = ds.find((x) => x.id === f.id);
+    if (d && Math.abs(d.cobrado - f.cobrado) > 0.004) { await updateRecord('emitida', { ...f, cobrado: d.cobrado }); changed = true; }
+  }
+  if (changed) await loadRows('emitida');
+}
+// Enlaza el cheque con su deuda y comprueba los importes. Devuelve false si no se debe guardar.
+async function prepCheque(rec, rows) {
+  const open = debts(rows, rec.id, S.rows.emitida), nk = TA.normKey;
+  let d = open.find((x) => x.id === rec.deuda);
+  if (!d) {
+    const same = open.find((x) => x.pendiente > 0 && nk(x.proveedor) && nk(x.proveedor) === nk(rec.proveedor) && nk(x.reparacion) === nk(rec.reparacion) );
+    if (same && await confirmDlg(`${same.proveedor} ya debe ${fmtMoney(same.pendiente)} (${same.reparacion}${same.pdfId ? ', factura ' + same.id : ''}). ¿Descontar este cheque de esa deuda?`, 'Sí, descontar')) d = same;
+  }
+  if (!d && !rec.proveedor) { toast('Falta el cliente.'); return false; }
+  if (!d && !rec.reparacion) { toast('Falta el tipo de reparación.'); return false; }
+  if (!(Number(rec.importe) > 0)) { toast('Falta el importe del cheque.'); return false; }
+  if (d) Object.assign(rec, { deuda: d.id, proveedor: d.proveedor, reparacion: d.reparacion, factura: d.pdfId ? d.id : 'Sin factura', cardId: d.pdfId || '', total: String(d.total) });
+  else { rec.deuda = rec.id; rec.factura = 'Sin factura'; if (rec.tipo === 'Total' && !rec.total) rec.total = rec.importe; }
+  if (!rec.tipo) { toast('Elige pago Total o Parcial.'); return false; }
+  if (!(Number(rec.total) > 0)) { toast('Falta el importe total a cobrar.'); return false; }
+  const left = Math.round(((d ? d.pendiente : Number(rec.total)) - Number(rec.importe)) * 100) / 100;
+  if (rec.tipo === 'Total' && left > 0) { toast(`No cubre todo: quedan ${fmtMoney(left)}. Marca "Parcial".`, 6000); return false; }
+  if (left < 0) return confirmDlg(`El cheque supera lo pendiente en ${fmtMoney(-left)}. ¿Guardar igualmente?`, 'Guardar');
+  return true;
+}
 async function doSaveReview(data) {
+  if (!S.rev || S.saving) return;
+  S.saving = true;
   const it = S.rev.item; let done = busy('Guardando…');
   try {
+    const cur = await DB.get(it.id); if (!cur) return;
+    it.pdfId = it.pdfId || cur.pdfId; it.cardId = it.cardId || cur.cardId;
     await ensureResources();
     const rows = await loadRows(it.kind);
-    const rec = recFromForm(it.kind, data, { id: it.id, pdfId: it.pdfId, cardId: it.cardId });
+    // Código correlativo; si es un reintento de un guardado a medias se conserva el mismo.
+    const written = !!it.code && rows.some((r) => r.id === it.code && r.pdfId === it.pdfId);
+    if (!it.code || (!written && rows.some((r) => r.id === it.code))) it.code = nextCode(it.kind, rows, Number(localStorage.getItem('ta_seq_' + it.kind)) || 0);
+    const rec = recFromForm(it.kind, data, { code: it.code, pdfId: it.pdfId, cardId: it.cardId });
+    if (it.kind === 'emitida' && !(rec.proveedor && Number(rec.total) > 0)) { toast('Faltan el cliente o el importe total.'); return; }
+    if (it.kind === 'cheque') { await loadRows('emitida'); done(); if (!await prepCheque(rec, rows)) return; done = busy('Guardando…'); }
     const dup = findDuplicate(it.kind, rec, rows);
     if (dup) { done(); const ok = await dupDialog(it.kind, dup); if (!ok) return; done = busy('Guardando…'); }
     if (!it.pdfId) { it.pdfId = await uploadPdf(it.pdf, 'tmp.pdf'); await DB.put(it); }
     if (it.cardPdf && !it.cardId) { it.cardId = await uploadPdf(it.cardPdf, 'tmp.pdf'); await DB.put(it); }
-    rec.pdfId = it.pdfId; rec.cardId = it.cardId || '';
-    const base = docName(it.kind, rec);
-    await renameFile(it.pdfId, base + '.pdf'); if (it.cardId) await renameFile(it.cardId, base + '_tarjeta.pdf');
-    await appendRecord(it.kind, rec);
-    await DB.del(it.id); leaveReview(); await refreshPend(); await loadRows(it.kind);
-    S.tab = it.kind === 'factura' ? 'facturas' : 'albaranes';
-    toast('Guardado en la hoja ✔'); go('home');
-  } catch (e) { fail(e); } finally { done(); }
+    rec.pdfId = it.pdfId; rec.cardId = it.cardId || rec.cardId || '';
+    await DB.put(it);
+    await renameFile(it.pdfId, rec.id + '.pdf'); if (it.cardId) await renameFile(it.cardId, rec.id + (it.kind === 'cheque' ? '_factura.pdf' : '_tarjeta.pdf'));
+    if (written) await updateRecord(it.kind, rec); // ya se escribió en un intento anterior
+    else await appendRecord(it.kind, rec);
+    localStorage.setItem('ta_seq_' + it.kind, rec.id.replace(/\D/g, ''));
+    await DB.del(it.id); leaveReview(); await refreshPend(); await loadRows(it.kind).then(() => it.kind === 'cheque' && syncEmitidas()).catch((e) => console.warn(e));
+    S.tab = TABS[it.kind];
+    toast(`Guardado como ${rec.id} ✔`); go('home');
+  } catch (e) { fail(e); } finally { S.saving = false; done(); }
 }
 
 /* ================= filas y filtros ================= */
-const kindOfTab = () => (S.tab === 'facturas' ? 'factura' : 'albaran');
+const TABS = { factura: 'facturas', albaran: 'albaranes', cheque: 'cheques', emitida: 'emitidas' };
+const kindOfTab = () => Object.keys(TABS).find((k) => TABS[k] === S.tab);
 function visibleRows(kind) {
   const f = S.f, q = TA.normKey(f.q);
   let rows = S.rows[kind].filter((r) => {
@@ -430,7 +539,7 @@ function visibleRows(kind) {
     if (f.from && (!r.fecha || r.fecha < f.from)) return false;
     if (f.to && (!r.fecha || r.fecha > f.to)) return false;
     if (q) {
-      const pick = { todo: [r.proveedor, r.obra, r.desc, r.numero], proveedor: [r.proveedor], obra: [r.obra], desc: [r.desc] }[f.field];
+      const pick = { todo: [r.id, r.proveedor, r.reparacion, r.obra, r.desc, r.numero], proveedor: [r.proveedor], obra: [r.obra, r.reparacion], desc: [r.desc] }[f.field];
       if (!pick.some((x) => TA.normKey(x).includes(q))) return false;
     }
     return true;
@@ -439,10 +548,12 @@ function visibleRows(kind) {
   return rows;
 }
 function cardHtml(r, kind) {
-  const K = KINDS[kind], amt = kind === 'factura' ? r.total : r.importe;
+  const K = KINDS[kind], amt = K.idx.importe != null ? r.importe : r.total;
+  const d = (kind === 'cheque' || kind === 'emitida') && allDebts().find((x) => x.id === (kind === 'cheque' ? r.deuda : r.id));
+  const saldo = d ? `<div class="rsub"><b>${d.pendiente > 0 ? 'Pendiente: ' + esc(fmtMoney(d.pendiente)) : 'Cobrado del todo ✔'}</b> de ${esc(fmtMoney(d.total))}${kind === 'cheque' && d.pdfId ? ' · ' + esc(d.id) : ''}</div>` : '';
   return `<div class="card row ${r.estado ? 'arch' : ''}" data-act="open" data-id="${esc(r.id)}">
     <div class="rtop"><span>${esc(r.proveedor || PEND)}</span><span>${amt !== '' ? esc(fmtMoney(amt)) : ''}</span></div>
-    <div class="rsub">${esc(fmtDate(r.fecha) || PEND)} · Nº ${esc(r.numero || PEND)} · ${esc(r.obra || 'obra ' + PEND)}${r.desc ? ' · ' + esc(r.desc) : ''}</div>
+    <div class="rsub">${/^(FAC|ALB|CH|FE)\d+$/.test(r.id) ? `<b>${esc(r.id)}</b> · ` : ''}${esc(fmtDate(r.fecha) || PEND)} · Nº ${esc(r.numero || PEND)}${K.idx.obra != null ? ' · ' + esc(r.obra || 'obra ' + PEND) : ''}${r.desc ? ' · ' + esc(r.desc) : ''}</div>${r.reparacion ? `<div class="rsub">🔧 ${esc(r.reparacion)}</div>` : ''}${saldo}
     <div class="rfoot"><label class="sw" data-stop><input type="checkbox" data-act="toggle" data-id="${esc(r.id)}" ${r.estado ? 'checked' : ''}> ${K.stateLabel}</label>
     ${r.estado ? '<span class="tag">Archivada</span>' : ''}</div></div>`;
 }
@@ -465,7 +576,10 @@ function vHome() {
   const kind = kindOfTab(), rows = visibleRows(kind), f = S.f;
   return `${connBanner()}${pendBanner()}
   <div class="seg"><button data-act="tab" data-v="facturas" class="${S.tab === 'facturas' ? 'on' : ''}">Facturas</button>
-  <button data-act="tab" data-v="albaranes" class="${S.tab === 'albaranes' ? 'on' : ''}">Albaranes</button></div>
+  <button data-act="tab" data-v="albaranes" class="${S.tab === 'albaranes' ? 'on' : ''}">Albaranes</button>
+  <button data-act="tab" data-v="emitidas" class="${S.tab === 'emitidas' ? 'on' : ''}">Emitidas</button>
+  <button data-act="tab" data-v="cheques" class="${S.tab === 'cheques' ? 'on' : ''}">Cheques</button></div>
+  ${kind === 'cheque' || kind === 'emitida' ? `<div class="banner info"><span>Total pendiente de cobrar: <b>${esc(fmtMoney(totalPend()))}</b></span></div>` : ''}
   <input id="q" type="search" placeholder="Buscar proveedor, obra, descripción…" value="${esc(f.q)}">
   <details class="flt"><summary>Filtros</summary><div class="g">
     <label class="muted">Buscar en<select id="ffield">${[['todo', 'Todo'], ['proveedor', 'Proveedor'], ['obra', 'Obra / Expediente'], ['desc', 'Descripción']].map(([v, l]) => `<option value="${v}" ${f.field === v ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
@@ -473,7 +587,7 @@ function vHome() {
     <label class="muted">Desde<input id="ffrom" type="date" value="${esc(f.from)}"></label>
     <label class="muted">Hasta<input id="fto" type="date" value="${esc(f.to)}"></label></div></details>
   <div id="list">${listHtml(kind, rows)}</div>
-  <div class="bar2"><button class="pri" data-act="scan" data-k="factura">📷 Factura / ticket</button><button class="pri" data-act="scan" data-k="albaran">📦 Albarán</button></div>`;
+  <div class="bar2" style="display:grid;grid-template-columns:1fr 1fr"><button class="pri" data-act="scan" data-k="factura">📷 Factura / ticket</button><button class="pri" data-act="scan" data-k="albaran">📦 Albarán</button><button class="pri" data-act="scan" data-k="emitida">🧾 Factura emitida</button><button class="pri" data-act="scan" data-k="cheque">💶 Cheque</button></div>`;
 }
 const listHtml = (kind, rows) => rows.length ? rows.map((r) => cardHtml(r, kind)).join('') :
   `<p class="muted">${S.rows[kind].length ? 'Sin resultados con estos filtros.' : 'Aún no hay datos (o falta conectar con Google).'}</p>`;
@@ -497,9 +611,12 @@ function formHtml(kind, d, locked) {
     const v = d[f.k] == null ? '' : d[f.k]; const pend = f.pend && v === '';
     const ph = f.pend ? PEND : '';
     let inp;
-    if (f.t === 'date') inp = `<input type="date" name="${f.k}" value="${esc(v)}">`;
+    if (f.t === 'sel') inp = `<select name="${f.k}">${['', ...f.opts].map((o) => `<option value="${o}" ${o === v ? 'selected' : ''}>${o || '—'}</option>`).join('')}</select>`;
+    else if (f.t === 'deuda') inp = `<select name="deuda"><option value="">Sin factura (deuda nueva)</option>${allDebts().filter((d) => d.pendiente > 0 || d.id === v).map((d) => `<option value="${esc(d.id)}" ${d.id === v ? 'selected' : ''}>${d.pdfId ? esc(d.id) : 'Sin factura'} · ${esc(d.proveedor)} · ${esc(d.reparacion)} · quedan ${esc(fmtMoney(d.pendiente))}</option>`).join('')}</select>`;
+    else if (f.t === 'date') inp = `<input type="date" name="${f.k}" value="${esc(v)}">`;
     else if (f.t === 'num') inp = `<input type="text" inputmode="decimal" name="${f.k}" value="${esc(v)}" placeholder="${ph}">`;
     else if (f.t === 'pago') inp = `<select name="pago">${['', 'Efectivo', 'Tarjeta', 'Transferencia', 'Otro'].map((o) => `<option value="${o}" ${o === v ? 'selected' : ''}>${o || '—'}</option>`).join('')}</select>`;
+    else if ((kind === 'cheque' || kind === 'emitida') && (f.k === 'proveedor' || f.k === 'reparacion')) inp = `<input type="text" name="${f.k}" value="${esc(v)}" placeholder="${ph}" list="l_${f.k}"><datalist id="l_${f.k}">${[...new Set([...S.rows.emitida, ...S.rows.cheque].map((r) => r[f.k]).filter(Boolean))].map((o) => `<option value="${esc(o)}">`).join('')}</datalist>`;
     else inp = `<input type="text" name="${f.k}" value="${esc(v)}" placeholder="${ph}" ${f.disabled || locked ? 'disabled' : ''} ${f.k === 'nif' ? 'autocapitalize="characters"' : ''}>`;
     return `<label class="fld ${pend ? 'pend' : ''}" ${f.pend ? 'data-pend="1"' : ''}><span>${f.l} <em>${PEND}</em></span>${inp}</label>`;
   }).join('') + '</form>';
@@ -537,12 +654,12 @@ function vDetail() {
   return `<div class="top"><h1>${esc(r.proveedor || PEND)}</h1><button data-act="back">‹ Volver</button></div>
   <div id="docs" class="docs card muted">Cargando documento…</div>
   <label class="sw"><input type="checkbox" id="dstate" ${r.estado ? 'checked' : ''}> ${K.stateLabel}${r.estado ? ' (archivada)' : ''}</label>
-  ${formHtml(kind, r)}
+  ${formHtml(kind, r).replace('name="deuda"', 'name="deuda" disabled')}
   <div class="actions"><button class="ok" data-act="detsave">Guardar cambios</button></div>`;
 }
 async function loadDocs() {
   const { kind, id } = S.det, r = S.rows[kind].find((x) => x.id === id), el = $('#docs'); if (!r || !el) return;
-  const items = [['Documento', r.pdfId], ['Justificante de tarjeta', r.cardId]].filter((x) => x[1]);
+  const items = [['Documento', r.pdfId], [kind === 'cheque' ? 'Factura emitida' : 'Justificante de tarjeta', r.cardId]].filter((x) => x[1]);
   const links = items.map(([l, i]) => `<a href="${fileUrl(i)}" target="_blank" rel="noopener">${l} en Drive</a>`).join(' · ');
   if (!Auth.valid()) { el.innerHTML = `<p>Conecta con Google para ver el PDF aquí.</p><p>${links}</p>`; return; }
   el.innerHTML = '<span class="spin"></span>Cargando…'; let html = '';
@@ -588,7 +705,7 @@ function vSettings() {
   <button data-act="connect2">Conectar (alternativa, sin ventana emergente)</button>
   ${ok ? '<button data-act="logout">Cerrar sesión</button>' : ''}</div></div>
   <h3>Enlaces fijos (solo lectura para contabilidad)</h3>
-  ${S.ids.folder ? link('Carpeta de PDF', folderUrl()) + link('Hoja Facturas', sheetUrl('factura')) + link('Hoja Albaranes', sheetUrl('albaran')) +
+  ${S.ids.folder ? link('Carpeta de PDF', folderUrl()) + link('Hoja Facturas', sheetUrl('factura')) + link('Hoja Albaranes', sheetUrl('albaran')) + (S.ids.emitida ? link('Hoja Facturas emitidas', sheetUrl('emitida')) : '') + (S.ids.cheque ? link('Hoja Cobros cheques', sheetUrl('cheque')) : '') +
     '<button data-act="reshare">Reaplicar permiso "cualquiera con el enlace · lector"</button>' : '<p class="muted">Se crearán al conectar con Google.</p>'}
   <div class="note">Cualquiera con el enlace puede leer los PDF y las hojas (incluidos NIF y datos de clientes). No los difundas fuera de contabilidad.</div>
   <p class="muted">Almacenamiento persistente: <span id="persist">…</span></p>`;
@@ -620,7 +737,7 @@ async function onToggle(kind, id, checked, cb) {
 
 document.addEventListener('click', async (e) => {
   const nb = e.target.closest('#nav button');
-  if (nb) { if (S.view === 'review') leaveReview(); S.view = nb.dataset.nav; if (S.view === 'pending') await refreshPend(); render(); return; }
+  if (nb) { if (S.view === 'review') { const it = S.rev.item, edits = typedEdits(); if (Object.keys(edits).length) { it.data = { ...it.data, ...edits }; it.status = 'extraido'; it.by = it.by || 'manual'; await putIfExists(it); } leaveReview(); } S.view = nb.dataset.nav; if (S.view === 'pending') await refreshPend(); render(); return; }
   if (e.target.closest('[data-stop]') && e.target.tagName !== 'INPUT') { return; }
   const el = e.target.closest('[data-act]'); if (!el) return;
   const act = el.dataset.act, d = el.dataset;
@@ -635,14 +752,15 @@ document.addEventListener('click', async (e) => {
       case 'connect2': Auth.redirect(); break;
       case 'logout': Auth.clear(); render(); break;
       case 'copy': navigator.clipboard.writeText(d.v).then(() => toast('Enlace copiado')); break;
-      case 'reshare': withAuth(async () => { await shareAnyone(S.ids.folder); await shareAnyone(S.ids.factura); await shareAnyone(S.ids.albaran); toast('Permisos aplicados'); }).catch(fail); break;
+      case 'reshare': withAuth(async () => { await shareAnyone(S.ids.folder); await shareAnyone(S.ids.factura); await shareAnyone(S.ids.albaran); await shareAnyone(S.ids.emitida); await shareAnyone(S.ids.cheque); toast('Permisos aplicados'); }).catch(fail); break;
       case 'back': S.det = null; go('home'); refreshList(); break;
       case 'shot': S.cap.target = d.t; $('#cam').click(); break;
       case 'gallery': S.cap.target = d.t; $('#gal').click(); break;
-      case 'rmpage': S.cap[d.t].splice(+d.i, 1); render(); break;
-      case 'capcancel': if (!S.cap.main.length && !S.cap.card.length || await confirmDlg('¿Descartar las fotos hechas?', 'Descartar')) { S.cap.urls.forEach((u) => URL.revokeObjectURL(u)); S.cap = null; go('home'); } break;
+      case 'rmpage': S.cap[d.t].splice(+d.i, 1); saveDraft(); render(); break;
+      case 'capcancel': if (!S.cap.main.length && !S.cap.card.length || await confirmDlg('¿Descartar las fotos hechas?', 'Descartar')) { S.cap.urls.forEach((u) => URL.revokeObjectURL(u)); S.cap = null; await DB.del('draft'); go('home'); } break;
       case 'capdone': finishCapture(); break;
-      case 'revsave': { const data = readForm(S.rev.item.kind); S.rev.item.data = data; withAuth(() => doSaveReview(data)).catch(fail); break; }
+      case 'revsave': { const it = S.rev.item, data = readForm(it.kind); it.data = data; it.status = 'extraido'; it.by = it.by || 'manual';
+        putIfExists(it).catch((x) => console.warn(x)); withAuth(() => doSaveReview(data)).catch(fail); break; }
       case 'revretry': reviewExtract(); break;
       case 'revother': reviewExtract(getS().provider === 'gemini' ? 'claude' : 'gemini'); break;
       case 'revleave': {
@@ -656,7 +774,10 @@ document.addEventListener('click', async (e) => {
         const { kind, id } = S.det, r = S.rows[kind].find((x) => x.id === id);
         const upd = { ...r, ...readForm(kind) }, st = $('#dstate').checked;
         if (st !== r.estado) { upd.estado = st; upd.estMod = dateToSerial(); }
-        withAuth(async () => { const done = busy('Guardando…'); try { await ensureResources(); await updateRecord(kind, upd); await loadRows(kind); toast('Cambios guardados'); S.det = null; go('home'); } finally { done(); } }).catch(fail);
+        withAuth(async () => { const done = busy('Guardando…'); try { await ensureResources(); await updateRecord(kind, upd);
+          const debtId = kind === 'cheque' ? upd.deuda : kind === 'emitida' ? upd.id : null;
+          if (debtId) for (const x of S.rows.cheque.filter((c) => c.id !== upd.id && c.deuda === debtId && c.total !== upd.total)) await updateRecord('cheque', { ...x, total: upd.total });
+          await loadRows(kind); if (debtId) { await loadRows('cheque'); await syncEmitidas(); } toast('Cambios guardados'); S.det = null; go('home'); } finally { done(); } }).catch(fail);
         break;
       }
       case 'retryall': { const done = busy('Procesando pendientes…'); try { await processQueue(true); } finally { done(); } break; }
@@ -674,6 +795,12 @@ document.addEventListener('input', (e) => {
 });
 document.addEventListener('change', (e) => {
   const t = e.target;
+  if (t.name === 'deuda' && t.value) {
+    const d = allDebts().find((x) => x.id === t.value);
+    if (d) for (const k of ['proveedor', 'reparacion', 'total']) {
+      const el = $(`#frm [name="${k}"]`); el.value = d[k] || ''; el.closest('.fld').classList.remove('pend');
+    }
+  }
   if (t.id === 'ffield') { S.f.field = t.value; refreshList(); }
   else if (t.id === 'farch') { S.f.arch = t.value; refreshList(); }
   else if (t.id === 'ffrom') { S.f.from = t.value; refreshList(); }
@@ -687,14 +814,15 @@ document.addEventListener('change', (e) => {
 async function onPhoto(inp) {
   const file = inp.files && inp.files[0]; inp.value = ''; if (!file || !S.cap) return;
   const done = busy('Procesando foto…');
-  try { const b = await photoToJpeg(file, S.cap.enhance); S.cap[S.cap.target].push(b); } catch (e) { fail(e); } finally { done(); }
+  try { const b = await photoToJpeg(file, S.cap.enhance); S.cap[S.cap.target].push(b); await saveDraft(); } catch (e) { fail(e); } finally { done(); }
   if (S.view === 'capture') render();
 }
 
 /* ================= arranque ================= */
 async function refreshAll() {
   await ensureResources();
-  await Promise.all([loadRows('factura'), loadRows('albaran')]);
+  await Promise.all(['factura', 'albaran', 'emitida', 'cheque'].map(loadRows));
+  await syncEmitidas();
   if (S.view === 'home') render();
 }
 async function kick() {
@@ -713,9 +841,11 @@ function loadGis() {
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
   await DB.open();
   S.ids = JSON.parse(localStorage.getItem('ta_ids') || '{}');
-  for (const k of ['factura', 'albaran']) { try { S.rows[k] = JSON.parse(localStorage.getItem('ta_cache_' + k) || '[]').filter((o) => /^[FA][a-z0-9]{2,}$/i.test(o.id)); } catch (e) { S.rows[k] = []; } }
+  for (const k of ['factura', 'albaran', 'emitida', 'cheque']) { try { S.rows[k] = JSON.parse(localStorage.getItem('ta_cache_' + k) || '[]').filter((o) => /^[FAC][a-z0-9]{2,}$/i.test(o.id)); } catch (e) { S.rows[k] = []; } }
   Auth.load(); Auth.consumeHash();
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+  const dr = await DB.get('draft');
+  if (dr && (dr.main.length || dr.card.length)) { S.cap = { ...dr, target: 'main', urls: new Map() }; S.view = 'capture'; toast('Recuperadas las fotos sin terminar. Pulsa "Continuar".', 6000); }
   render(); loadGis();
   window.addEventListener('online', () => { loadGis(); kick(); });
   document.addEventListener('visibilitychange', () => { if (!document.hidden) kick(); });
