@@ -8,12 +8,12 @@
       label: 'Factura / ticket',
       sheet: 'Facturas',
       tag: 'FACT',
-      cols: ['ID', 'Fecha', 'Proveedor', 'NIF', 'Nº factura', 'Base imponible', 'IVA', 'Total', 'Forma de pago',
+      cols: ['Código', 'Fecha', 'Proveedor', 'NIF', 'Nº factura', 'Base imponible', 'IVA', 'Total', 'Forma de pago',
         'Obra / Expediente', 'Descripción', 'PDF documento', 'PDF justificante tarjeta', 'Tramitado', 'Alta',
         'Estado modificado', 'ID PDF', 'ID PDF tarjeta'],
       idx: { id: 0, fecha: 1, proveedor: 2, nif: 3, numero: 4, base: 5, iva: 6, total: 7, pago: 8, obra: 9, desc: 10,
         link: 11, linkCard: 12, estado: 13, alta: 14, estMod: 15, pdfId: 16, cardId: 17 },
-      hidden: [0, 16, 17], money: [5, 6, 7], widths: { 2: 200, 9: 170, 10: 240 },
+      hidden: [16, 17], money: [5, 6, 7], widths: { 2: 200, 9: 170, 10: 240 },
       stateLabel: 'Tramitado', stateDone: 'Tramitada',
       fields: [
         { k: 'fecha', l: 'Fecha', t: 'date', pend: 1 },
@@ -32,11 +32,11 @@
       label: 'Albarán',
       sheet: 'Albaranes',
       tag: 'ALB',
-      cols: ['ID', 'Fecha', 'Proveedor', 'Nº albarán', 'Descripción material', 'Unidades', 'Importe',
+      cols: ['Código', 'Fecha', 'Proveedor', 'Nº albarán', 'Descripción material', 'Unidades', 'Importe',
         'Obra / Expediente', 'Factura vinculada', 'PDF albarán', 'Facturado', 'Alta', 'Estado modificado', 'ID PDF'],
       idx: { id: 0, fecha: 1, proveedor: 2, numero: 3, desc: 4, unidades: 5, importe: 6, obra: 7, facturaVinc: 8,
         link: 9, estado: 10, alta: 11, estMod: 12, pdfId: 13 },
-      hidden: [0, 13], money: [6], widths: { 2: 200, 4: 260, 7: 170 },
+      hidden: [13], money: [6], widths: { 2: 200, 4: 260, 7: 170 },
       stateLabel: 'Facturado', stateDone: 'Facturado',
       fields: [
         { k: 'fecha', l: 'Fecha', t: 'date', pend: 1 },
@@ -50,6 +50,62 @@
       ]
     }
   };
+
+  KINDS.emitida = {
+    label: 'Factura emitida', sheet: 'Facturas emitidas', tag: 'EMIT',
+    cols: ['Código', 'Fecha', 'Cliente', 'Obra / Reparación', 'Nº factura', 'Importe total', 'Cobrado', 'Pendiente de cobrar', 'Notas',
+      'Factura', 'Cobrada', 'Alta', 'Estado modificado', 'ID PDF'],
+    idx: { id: 0, fecha: 1, proveedor: 2, reparacion: 3, numero: 4, total: 5, cobrado: 6, saldo: 7, desc: 8, link: 9, estado: 10, alta: 11, estMod: 12, pdfId: 13 },
+    hidden: [13], money: [5, 6, 7], widths: { 2: 220, 3: 220, 7: 150, 8: 200 },
+    stateLabel: 'Cobrada', stateDone: 'Cobrada',
+    fields: [
+      { k: 'proveedor', l: 'Cliente / Comunidad', pend: 1 },
+      { k: 'reparacion', l: 'Obra / Tipo de reparación', pend: 1 },
+      { k: 'numero', l: 'Nº factura', pend: 1 },
+      { k: 'total', l: 'Importe total', t: 'num', pend: 1 },
+      { k: 'fecha', l: 'Fecha', t: 'date', pend: 1 },
+      { k: 'desc', l: 'Notas' }
+    ]
+  };
+  KINDS.cheque = {
+    label: 'Cheque', sheet: 'Cobros cheques', tag: 'CHEQUE',
+    cols: ['Código', 'Fecha', 'Cliente', 'Obra / Reparación', 'Factura emitida', 'Total a cobrar', 'Importe cheque', 'Pendiente de cobrar', 'Tipo de pago',
+      'Nº cheque', 'Banco', 'Notas', 'Foto cheque', 'Ingresado', 'Alta', 'Estado modificado', 'ID PDF', 'ID deuda', 'Foto factura', 'ID PDF factura'],
+    idx: { id: 0, fecha: 1, proveedor: 2, reparacion: 3, factura: 4, total: 5, importe: 6, saldo: 7, tipo: 8, numero: 9, banco: 10, desc: 11,
+      link: 12, estado: 13, alta: 14, estMod: 15, pdfId: 16, deuda: 17, linkCard: 18, cardId: 19 },
+    hidden: [16, 17, 19], money: [5, 6, 7], widths: { 2: 220, 3: 220, 4: 120, 7: 150, 11: 200 },
+    stateLabel: 'Ingresado', stateDone: 'Ingresado',
+    fields: [
+      { k: 'deuda', l: 'Factura o deuda pendiente', t: 'deuda' },
+      { k: 'proveedor', l: 'Cliente / Comunidad', pend: 1 },
+      { k: 'reparacion', l: 'Obra / Tipo de reparación', pend: 1 },
+      { k: 'total', l: 'Importe total de la factura', t: 'num', pend: 1 },
+      { k: 'tipo', l: 'Tipo de pago', t: 'sel', opts: ['Total', 'Parcial'], pend: 1 },
+      { k: 'importe', l: 'Importe de este cheque', t: 'num', pend: 1 },
+      { k: 'fecha', l: 'Fecha del cheque', t: 'date', pend: 1 },
+      { k: 'numero', l: 'Nº cheque', pend: 1 },
+      { k: 'banco', l: 'Banco' },
+      { k: 'desc', l: 'Notas' }
+    ]
+  };
+
+  // Deudas: facturas emitidas y cobros sin factura, con lo cobrado y lo pendiente.
+  function debts(rows, exceptId, invoices = []) {
+    const m = new Map(), round = (n) => Math.round(n * 100) / 100;
+    for (const f of invoices) {
+      const total = Number(f.total) || 0;
+      m.set(f.id, { id: f.id, proveedor: f.proveedor, reparacion: f.reparacion, total, cobrado: 0, pendiente: total, pdfId: f.pdfId });
+    }
+    for (const r of rows) {
+      if (r.id === exceptId) continue;
+      const k = r.deuda || r.id;
+      const d = m.get(k) || { id: k, proveedor: r.proveedor, reparacion: r.reparacion, total: Number(r.total) || 0, cobrado: 0 };
+      d.cobrado = round(d.cobrado + (Number(r.importe) || 0));
+      d.pendiente = round(d.total - d.cobrado);
+      m.set(k, d);
+    }
+    return [...m.values()];
+  }
 
   /* ---------- fechas y números ---------- */
   const pad = (n) => String(n).padStart(2, '0');
@@ -84,7 +140,7 @@
     const lc = s.lastIndexOf(','), ld = s.lastIndexOf('.');
     if (lc > -1 && ld > -1) s = lc > ld ? s.replace(/\./g, '').replace(',', '.') : s.replace(/,/g, '');
     else if (lc > -1) s = s.replace(/,/g, '.');
-    else if (ld > -1 && (s.match(/\./g) || []).length > 1) s = s.replace(/\./g, '');
+    else if (ld > -1 && ((s.match(/\./g) || []).length > 1 || /^-?[1-9]\d{0,2}\.\d{3}$/.test(s))) s = s.replace(/\./g, '');
     const n = Number(s);
     return isFinite(n) ? String(Math.round(n * 100) / 100) : '';
   }
@@ -106,12 +162,23 @@
     }
     row[I.id] = r.id;
     const url = (id) => `https://drive.google.com/file/d/${id}/view`;
-    if (r.pdfId) row[I.link] = `=HYPERLINK("${url(r.pdfId)}","Ver PDF")`;
-    if (I.linkCard != null && r.cardId) row[I.linkCard] = `=HYPERLINK("${url(r.cardId)}","Ver justificante")`;
+    if (r.pdfId) row[I.link] = `=HYPERLINK("${url(r.pdfId)}";"Ver PDF")`;
+    if (I.linkCard != null && r.cardId) row[I.linkCard] = `=HYPERLINK("${url(r.cardId)}";"${kind === 'cheque' ? 'Ver factura' : 'Ver justificante'}")`;
     row[I.estado] = !!r.estado;
     row[I.alta] = r.alta === '' || r.alta == null ? '' : r.alta;
     row[I.estMod] = r.estMod === '' || r.estMod == null ? '' : r.estMod;
     row[I.pdfId] = r.pdfId || '';
+    if (kind === 'emitida') {
+      row[I.cobrado] = Number(r.cobrado) || 0;
+      row[I.saldo] = Number(r.total) ? Math.round((Number(r.total) - row[I.cobrado]) * 100) / 100 : PEND;
+    }
+    if (kind === 'cheque') {
+      row[I.factura] = r.factura || 'Sin factura';
+      row[I.deuda] = r.deuda || r.id;
+      const col = (i) => `${String.fromCharCode(65 + i)}:${String.fromCharCode(65 + i)}`, me = (i) => `INDEX(${col(i)};ROW())`;
+      // sin referencias a la fila: la fórmula sigue valiendo al ordenar la hoja
+      row[I.saldo] = `=ROUND(${me(I.total)}-SUMIF(${col(I.deuda)};${me(I.deuda)};${col(I.importe)});2)`;
+    }
     if (I.cardId != null) row[I.cardId] = r.cardId || '';
     return row;
   }
@@ -127,6 +194,8 @@
     }
     r.id = String(g(I.id));
     r.pdfId = String(g(I.pdfId));
+    if (kind === 'cheque') { r.deuda = String(g(I.deuda)) || r.id; r.factura = String(g(I.factura)); }
+    if (kind === 'emitida') r.cobrado = Number(g(I.cobrado)) || 0;
     r.cardId = I.cardId != null ? String(g(I.cardId)) : '';
     const st = g(I.estado);
     r.estado = st === true || String(st).toUpperCase() === 'TRUE';
@@ -139,7 +208,7 @@
   function findDuplicate(kind, rec, rows) {
     const prov = normKey(rec.proveedor);
     if (!prov || !rec.fecha) return null;
-    const tkey = kind === 'factura' ? 'total' : 'importe';
+    const tkey = KINDS[kind].idx.importe != null ? 'importe' : 'total';
     const n1 = normKey(rec.numero);
     for (const row of rows) {
       if (row.id === rec.id) continue;
@@ -164,6 +233,10 @@
       '"fecha", "proveedor" (razón social o nombre comercial del emisor), "nif" (NIF/CIF del emisor), ' +
       '"numero" (número de factura o de ticket), "base" (base imponible), "iva" (importe del IVA, no el porcentaje), ' +
       '"total", "forma_pago" (una de: efectivo, tarjeta, transferencia, otro).';
+    if (kind === 'emitida') return base + ' El documento es una factura que NOSOTROS hemos emitido a un cliente. Claves: "fecha", "proveedor" (el CLIENTE que la recibe, ' +
+      'normalmente una comunidad de propietarios; NUNCA la empresa que la emite), "reparacion" (tipo de trabajo, breve), "numero" (número de factura), "total".';
+    if (kind === 'cheque') return base + ' El documento es un cheque o pagaré. Claves: "fecha", "proveedor" (quien firma y paga, NO el beneficiario ni el banco), ' +
+      '"numero" (número del cheque), "banco", "importe".';
     return base + ' Claves: "fecha", "proveedor", "numero" (número de albarán), ' +
       '"descripcion" (descripción breve del material, máximo 120 caracteres), ' +
       '"unidades" (cantidad total o resumen breve, p. ej. "10 uds"), "importe" (importe total solo si consta; muchos albaranes no llevan precios).';
@@ -190,6 +263,9 @@
         base: normNum(j.base), iva: normNum(j.iva), total: normNum(j.total), pago: normPago(j.forma_pago || j.pago),
         obra: '', desc: '' };
     }
+    if (kind === 'emitida') return { fecha: normDate(j.fecha), proveedor: s(j.proveedor), reparacion: s(j.reparacion), numero: s(j.numero), total: normNum(j.total), desc: '' };
+    if (kind === 'cheque') return { fecha: normDate(j.fecha), proveedor: s(j.proveedor), numero: s(j.numero), banco: s(j.banco),
+      importe: normNum(j.importe), deuda: '', reparacion: '', tipo: '', total: '', desc: '' };
     return { fecha: normDate(j.fecha), proveedor: s(j.proveedor), numero: s(j.numero), desc: s(j.descripcion || j.desc).slice(0, 200),
       unidades: s(j.unidades), importe: normNum(j.importe), obra: '', facturaVinc: '' };
   }
@@ -254,7 +330,14 @@
     return out;
   }
 
-  const api = { PEND, KINDS, normDate, isoToEs, esToIso, serialToIso, dateToSerial, normNum, fmtMoney, fmtDate, normKey, slug,
+  const PREFIX = { factura: 'FAC', albaran: 'ALB', cheque: 'CH', emitida: 'FE' };
+  function nextCode(kind, rows, last = 0) {
+    const re = new RegExp(`^${PREFIX[kind]}(\\d+)$`);
+    const n = rows.reduce((m, r) => Math.max(m, +((re.exec(r.id) || [])[1] || 0)), last);
+    return PREFIX[kind] + String(n + 1).padStart(4, '0');
+  }
+
+  const api = { nextCode, debts, PEND, KINDS, normDate, isoToEs, esToIso, serialToIso, dateToSerial, normNum, fmtMoney, fmtDate, normKey, slug,
     toRow, fromRow, findDuplicate, promptFor, normPago, parseAIJson, jpegInfo, buildPdfBytes, pdfToJpegs };
   globalThis.TA = api;
   if (typeof module !== 'undefined') module.exports = api;
